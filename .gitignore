@@ -5,3 +5,6 @@ dist/
 *.sqlite-shm
 *.sqlite-wal
 coverage/
+data/
+.env.*
+!.env.example
