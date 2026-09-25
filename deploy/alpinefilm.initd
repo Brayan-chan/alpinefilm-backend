@@ -10,4 +10,8 @@ error_log="/var/log/alpinefilm.err"
 supervisor="supervise-daemon"
 respawn_delay=5
 respawn_max=5
+umask=0027
 depend() { need net; after tailscale; }
+start_pre() {
+  checkpath -f -m 0640 -o alpinefilm:alpinefilm "$output_log" "$error_log"
+}
