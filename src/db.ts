@@ -1,10 +1,16 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { config } from './config.js';
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { config } from "./config.js";
 
 fs.mkdirSync(path.dirname(config.databasePath), { recursive: true });
-for (const dir of [config.videoDir, config.posterDir, config.subtitleDir, config.uploadDir]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of [
+  config.videoDir,
+  config.posterDir,
+  config.subtitleDir,
+  config.uploadDir,
+])
+  fs.mkdirSync(dir, { recursive: true });
 // node:sqlite's parameter overloads are stricter than Express' validated route
 // types. Keep the database boundary dynamic and validate every input with Zod.
 export const db: any = new DatabaseSync(config.databasePath);
@@ -17,3 +23,35 @@ CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, movie_id TEXT NOT NULL R
 CREATE TABLE IF NOT EXISTS playback_progress(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE, position_seconds REAL NOT NULL, duration_seconds REAL NOT NULL, completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(user_id,movie_id));
 CREATE TABLE IF NOT EXISTS favorites(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY(user_id,movie_id));
 CREATE INDEX IF NOT EXISTS idx_movies_status ON movies(status); CREATE INDEX IF NOT EXISTS idx_uploads_status ON uploads(status);`);
+
+// Versioned, additive migrations preserve existing libraries.
+db.exec(
+  "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+);
+if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version=1").get()) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires_at TEXT NOT NULL,revoked_at TEXT);
+      ALTER TABLE refresh_tokens ADD COLUMN session_id TEXT REFERENCES sessions(id);
+      CREATE INDEX IF NOT EXISTS idx_refresh_session ON refresh_tokens(session_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);`);
+    db.prepare("INSERT INTO schema_migrations VALUES(1,?)").run(
+      new Date().toISOString(),
+    );
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+export function transaction<T>(fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
