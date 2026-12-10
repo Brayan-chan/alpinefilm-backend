@@ -109,6 +109,57 @@ test(
       await api.cancelUpload(u.uploadId);
       await api.deleteMovie(m.id);
       assert.equal((await api.movies()).data.length, 0);
+      const series = await api.saveSeriesContent("series", {
+        title: "Serie contrato",
+        description: "",
+        year: null,
+        genres: [],
+      });
+      assert.equal((await api.series("", 1, true)).meta.total, 1);
+      assert.equal((await api.series()).meta.total, 0);
+      const season = await api.saveSeriesContent(
+        "seasons",
+        { number: 1 },
+        undefined,
+        series.id,
+      );
+      const episode = await api.saveSeriesContent(
+        "episodes",
+        { number: 1, title: "Piloto" },
+        undefined,
+        season.id,
+      );
+      assert.equal((await api.seasons(series.id))[0].id, season.id);
+      assert.equal((await api.episodes(season.id))[0].id, episode.id);
+      const episodeUpload = await api.createEpisodeUpload(
+        episode.id,
+        "chapter.mkv.mp4",
+        4,
+      );
+      assert.equal(
+        (await api.episodeUploads())[0].uploadId,
+        episodeUpload.uploadId,
+      );
+      await api.cancelUpload(episodeUpload.uploadId);
+      const file=path.join(root,"videos","contract-episode.mp4");
+      fs.writeFileSync(file,"stream-contract");
+      const mediaId=db.prepare("SELECT media_id FROM episodes WHERE id=?").get(episode.id).media_id;
+      const {saveVideo}=await import("../src/video-assets.js");
+      saveVideo(mediaId,file,15,{duration:100,videoCodec:"h264",audioCodec:null,width:160,height:90});
+      await api.publishSeriesContent("episodes",episode.id,true);
+      await api.publishSeriesContent("seasons",season.id,true);
+      await api.publishSeriesContent("series",series.id,true);
+      await api.saveProgress(episode.id,42,100,false,"episode");
+      assert.equal((await api.episodeProgress(episode.id)).positionSeconds,42);
+      assert.equal((await api.seriesWatch(series.id))[0].positionSeconds,42);
+      const playback=await api.playback(episode.id,"episode");
+      assert.match(playback.streamUrl,/\/episodes\//);
+      const stream=await fetch(mediaUrl(playback.streamUrl),{headers:{Range:"bytes=0-5"}});
+      assert.equal(stream.status,206);
+      assert.equal(await stream.text(),"stream");
+
+      await api.deleteSeriesContent("series", series.id);
+      assert.equal((await api.series("", 1, true)).meta.total, 0);
       await api.logout();
       assert.equal(await api.restore(), null);
       await assert.rejects(api.movies(), /Sesión/);
