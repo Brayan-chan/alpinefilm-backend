@@ -1,3 +1,4 @@
+import { videoTarget, setVideoStatus, saveVideo } from "./video-assets.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -19,21 +20,24 @@ export const busyMovies = new Set<string>();
 const now = () => new Date().toISOString();
 const map = (u: any) => ({
   uploadId: u.id,
-  movieId: u.movie_id,
+  ...(u.movie_id ? { movieId: u.movie_id } : { episodeId: u.episode_id }),
+  mediaId: u.media_id,
   fileName: u.file_name,
   fileSize: u.expected_size,
   offset: u.received_bytes,
   status: u.status,
   expiresAt: u.expires_at,
   chunkSize: config.UPLOAD_CHUNK_BYTES,
+  preparation: db.prepare("SELECT status,error_code AS errorCode,error_message AS errorMessage FROM preparation_jobs WHERE upload_id=?").get(u.id) ?? null,
 });
 const get = (id: string) => {
   const u = db.prepare("SELECT * FROM uploads WHERE id=?").get(id);
   if (!u) throw new ApiError(404, "UPLOAD_NOT_FOUND", "Subida no encontrada.");
   return u;
 };
-function pending(id: string) {
+function pending(id: string, preparing = false) {
   const u = get(id);
+  if (!preparing && hasPreparation(u.media_id)) throw new ApiError(409,"UPLOAD_BUSY","El video está en la cola de preparación.");
   if (u.status !== "pending")
     throw new ApiError(
       409,
@@ -44,18 +48,14 @@ function pending(id: string) {
     throw new ApiError(410, "UPLOAD_EXPIRED", "La subida caducó.");
   return u;
 }
-function restoreMovie(id: string) {
-  db.prepare(
-    "UPDATE movies SET status=CASE WHEN video_path IS NULL THEN 'draft' ELSE 'hidden' END,updated_at=? WHERE id=?",
-  ).run(now(), id);
-}
+const restoreVideo = setVideoStatus;
 // Called on startup before accepting traffic, then periodically. Finalizing rows
 // retain enough information to recover a crash between rename and database commit.
 export function recoverUploads() {
   for (const u of db
     .prepare("SELECT * FROM uploads WHERE status='finalizing'")
     .all()) {
-    const dest = path.join(config.videoDir, `${u.movie_id}-${u.id}.mp4`);
+    const dest = path.join(config.videoDir, `${u.media_id}-${u.id}.mp4`);
     safeRemove(dest + ".preparing.mp4", config.videoDir);
     if (fs.existsSync(dest)) {
       if (!fs.existsSync(u.temporary_path))
@@ -63,25 +63,28 @@ export function recoverUploads() {
       else safeRemove(dest, config.videoDir); // Remux kept the original intact.
     }
     db.prepare("UPDATE uploads SET status='pending' WHERE id=?").run(u.id);
+    setVideoStatus(u.media_id,"uploading");
   }
   // A crash after DB commit may leave the original transport stream behind.
   for (const u of db
     .prepare("SELECT temporary_path FROM uploads WHERE status='completed'")
     .all())
     safeRemove(u.temporary_path, config.uploadDir);
+  db.exec(`UPDATE preparation_jobs SET status='completed' WHERE upload_id IN (SELECT id FROM uploads WHERE status='completed');
+    UPDATE preparation_jobs SET status='queued' WHERE status='running';`);
   cleanupUploads();
 }
 export function cleanupUploads() {
   for (const u of db
     .prepare("SELECT * FROM uploads WHERE status='pending' AND expires_at<=?")
     .all(now())) {
-    if (busyMovies.has(u.movie_id)) continue;
+    if (busyMovies.has(u.media_id) || hasPreparation(u.media_id)) continue;
     safeRemove(u.temporary_path, config.uploadDir);
     transaction(() => {
       db.prepare(
         "UPDATE uploads SET status='expired',updated_at=? WHERE id=?",
       ).run(now(), u.id);
-      restoreMovie(u.movie_id);
+      restoreVideo(u.media_id);
     });
   }
 }
@@ -108,36 +111,37 @@ uploads.get("/", (_req, res) => {
 uploads.post("/", (req, res) => {
   const p = z
     .object({
-      movieId: z.string().uuid(),
+      movieId: z.string().uuid().optional(),
+      episodeId: z.string().uuid().optional(),
       fileName: z
         .string()
         .min(1)
         .max(255)
-        .refine((n) => path.extname(n).toLowerCase() === ".mp4", "Usa MP4"),
+        .refine((n) => [".mp4", ".mkv", ".ts", ".mts", ".m2ts"].includes(path.extname(n).toLowerCase()), "Usa MP4, MKV o MPEG-TS"),
       fileSize: z.number().int().positive().max(config.MAX_VIDEO_BYTES),
-      mimeType: z.literal("video/mp4"),
+      mimeType: z.enum(["video/mp4", "video/x-matroska", "video/matroska", "video/mp2t", "application/octet-stream"]).default("application/octet-stream"),
       sha256: z
         .string()
         .regex(/^[a-f0-9]{64}$/i)
         .transform((s) => s.toLowerCase())
         .optional(),
     })
+    .refine((p) => Boolean(p.movieId) !== Boolean(p.episodeId), "Indica película o capítulo, no ambos")
     .parse(req.body);
   cleanupUploads();
-  const m = db.prepare("SELECT * FROM movies WHERE id=?").get(p.movieId);
-  if (!m) throw new ApiError(404, "MOVIE_NOT_FOUND", "Película no encontrada.");
+  const target = videoTarget(p);
   if (
-    busyMovies.has(p.movieId) ||
+    busyMovies.has(target.mediaId) ||
     db
       .prepare(
-        "SELECT id FROM uploads WHERE movie_id=? AND status IN ('pending','finalizing')",
+        "SELECT id FROM uploads WHERE media_id=? AND status IN ('pending','finalizing')",
       )
-      .get(p.movieId)
+      .get(target.mediaId)
   )
     throw new ApiError(
       409,
       "UPLOAD_ACTIVE",
-      "Ya existe una subida para esta película.",
+      "Ya existe una subida para este video.",
     );
   const reserved = db
     .prepare(
@@ -151,9 +155,9 @@ uploads.post("/", (req, res) => {
   fs.closeSync(fs.openSync(temporary, "wx", 0o600));
   try {
     transaction(() => {
-      db.prepare("INSERT INTO uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      db.prepare("INSERT INTO uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
         id,
-        p.movieId,
+        target.movieId,
         path.basename(p.fileName),
         temporary,
         p.fileSize,
@@ -164,10 +168,10 @@ uploads.post("/", (req, res) => {
         new Date(Date.now() + 48 * 3600_000).toISOString(),
         stamp,
         stamp,
+        target.mediaId,
+        target.episodeId,
       );
-      db.prepare(
-        "UPDATE movies SET status='uploading',updated_at=? WHERE id=?",
-      ).run(stamp, p.movieId);
+      setVideoStatus(target.mediaId, "uploading");
     });
   } catch (e) {
     safeRemove(temporary, config.uploadDir);
@@ -191,7 +195,7 @@ uploads.get("/:id", (req, res) =>
 );
 uploads.patch("/:id", async (req, res) => {
   const u = pending(String(req.params.id));
-  if (busyMovies.has(u.movie_id))
+  if (busyMovies.has(u.media_id))
     throw new ApiError(409, "UPLOAD_BUSY", "Hay una operación en curso.");
   const offset = Number(req.header("Upload-Offset")),
     length = Number(req.header("Content-Length"));
@@ -213,7 +217,7 @@ uploads.patch("/:id", async (req, res) => {
   )
     throw new ApiError(413, "INVALID_CHUNK_SIZE", "Fragmento inválido.");
   ensureSpace(length);
-  busyMovies.add(u.movie_id);
+  busyMovies.add(u.media_id);
   let received = 0;
   try {
     const meter = new Transform({
@@ -246,20 +250,20 @@ uploads.patch("/:id", async (req, res) => {
     fs.truncateSync(u.temporary_path, offset);
     throw e;
   } finally {
-    busyMovies.delete(u.movie_id);
+    busyMovies.delete(u.media_id);
   }
 });
-uploads.post("/:id/complete", async (req, res) => {
-  const u = pending(String(req.params.id));
-  if (busyMovies.has(u.movie_id))
+export async function completeUpload(id: string) {
+  const u = pending(id, true);
+  if (busyMovies.has(u.media_id))
     throw new ApiError(409, "UPLOAD_BUSY", "Hay una operación en curso.");
   if (
     u.received_bytes !== u.expected_size ||
     fs.statSync(u.temporary_path).size !== u.expected_size
   )
     throw new ApiError(409, "UPLOAD_INCOMPLETE", "Faltan fragmentos.");
-  busyMovies.add(u.movie_id);
-  const dest = path.join(config.videoDir, `${u.movie_id}-${u.id}.mp4`);
+  busyMovies.add(u.media_id);
+  const dest = path.join(config.videoDir, `${u.media_id}-${u.id}.mp4`);
   const prepared = dest + ".preparing.mp4";
   let moved = false,
     remuxed = false,
@@ -273,10 +277,12 @@ uploads.post("/:id/complete", async (req, res) => {
     }
     let info = await probe(u.temporary_path, true);
     const old = db
-      .prepare("SELECT video_path FROM movies WHERE id=?")
-      .get(u.movie_id).video_path;
+      .prepare("SELECT video_path FROM media_assets WHERE id=?")
+      .get(u.media_id).video_path;
     db.prepare("UPDATE uploads SET status='finalizing' WHERE id=?").run(u.id);
-    if (info.transportStream) {
+    // Keep the legacy movie status understood by installed APKs. Job state exposes preparation.
+    setVideoStatus(u.media_id, "uploading");
+    if (info.needsRemux) {
       const originalDuration = info.duration;
       info = await remuxTransportStream(u.temporary_path, prepared);
       if (
@@ -297,35 +303,22 @@ uploads.post("/:id/complete", async (req, res) => {
       db.prepare(
         "UPDATE uploads SET status='completed',updated_at=? WHERE id=?",
       ).run(now(), u.id);
-      db.prepare(
-        "UPDATE movies SET video_path=?,mime_type='video/mp4',file_size=?,duration_seconds=?,video_codec=?,audio_codec=?,width=?,height=?,status='hidden',updated_at=? WHERE id=?",
-      ).run(
-        dest,
-        finalSize,
-        info.duration,
-        info.videoCodec,
-        info.audioCodec,
-        info.width,
-        info.height,
-        now(),
-        u.movie_id,
-      );
+      saveVideo(u.media_id, dest, finalSize, info);
     });
     committed = true;
     try {
       if (remuxed) safeRemove(u.temporary_path, config.uploadDir);
       safeRemove(old, config.videoDir);
     } catch {
-      console.error("No se pudo limpiar la versión anterior de", u.movie_id);
+      console.error("No se pudo limpiar la versión anterior de", u.media_id);
     }
-    res.json({
-      data: {
-        movieId: u.movie_id,
+    return {
+        ...(u.movie_id ? { movieId: u.movie_id } : { episodeId: u.episode_id }),
+  mediaId: u.media_id,
         fileSize: finalSize,
         status: "hidden",
         durationSeconds: info.duration,
-      },
-    });
+      };
   } catch (e) {
     if (!committed) {
       safeRemove(prepared, config.videoDir);
@@ -334,35 +327,79 @@ uploads.post("/:id/complete", async (req, res) => {
         else fs.renameSync(dest, u.temporary_path);
       }
       db.prepare("UPDATE uploads SET status='pending' WHERE id=?").run(u.id);
+      setVideoStatus(u.media_id, "uploading");
     }
     throw e;
   } finally {
-    busyMovies.delete(u.movie_id);
+    busyMovies.delete(u.media_id);
   }
+}
+
+export function hasPreparation(mediaId: string): boolean {
+  return Boolean(db.prepare(`SELECT 1 FROM preparation_jobs j JOIN uploads u ON u.id=j.upload_id
+    WHERE u.media_id=? AND j.status IN ('queued','running')`).get(mediaId));
+}
+let draining = false;
+export async function drainPreparations() {
+  if (draining) return;
+  draining = true;
+  try {
+    while (true) {
+      const job = db.prepare("SELECT upload_id FROM preparation_jobs WHERE status='queued' ORDER BY updated_at,upload_id LIMIT 1").get();
+      if (!job) break;
+      db.prepare("UPDATE preparation_jobs SET status='running',updated_at=? WHERE upload_id=?").run(now(),job.upload_id);
+      try {
+        await completeUpload(job.upload_id);
+        db.prepare("UPDATE preparation_jobs SET status='completed',error_code=NULL,error_message=NULL,updated_at=? WHERE upload_id=?").run(now(),job.upload_id);
+      } catch (error) {
+        const e = error instanceof ApiError ? error : new ApiError(500,'PREPARATION_FAILED','No se pudo preparar el video. La subida se conserva.');
+        db.prepare("UPDATE preparation_jobs SET status='failed',error_code=?,error_message=?,updated_at=? WHERE upload_id=?").run(e.code,e.message,now(),job.upload_id);
+      }
+    }
+  } finally { draining = false; }
+}
+uploads.post("/:id/complete", async (req, res) => {
+  const id = String(req.params.id);
+  const u = get(id);
+  if (req.query.async === 'true') {
+    if (hasPreparation(u.media_id)) return res.status(202).json({data:map(u)});
+    pending(id);
+    if (busyMovies.has(u.media_id)) throw new ApiError(409,'UPLOAD_BUSY','Hay una operación en curso.');
+    if (u.received_bytes !== u.expected_size || fs.statSync(u.temporary_path).size !== u.expected_size)
+      throw new ApiError(409,'UPLOAD_INCOMPLETE','Faltan fragmentos.');
+    db.prepare(`INSERT INTO preparation_jobs VALUES(?,'queued',NULL,NULL,?)
+      ON CONFLICT(upload_id) DO UPDATE SET status='queued',error_code=NULL,error_message=NULL,updated_at=excluded.updated_at`).run(id,now());
+    res.status(202).json({data:map(u)});
+    void drainPreparations().catch(() => console.error('Falló la cola de preparación'));
+    return;
+  }
+  pending(id);
+  res.json({ data: await completeUpload(id) });
 });
 uploads.delete("/:id", (req, res) => {
   const u = get(String(req.params.id));
-  if (busyMovies.has(u.movie_id))
+  if (busyMovies.has(u.media_id))
     throw new ApiError(409, "UPLOAD_BUSY", "Hay una operación en curso.");
   if (u.status === "completed")
     throw new ApiError(
       409,
       "UPLOAD_COMPLETED",
-      "El archivo ya pertenece a la película.",
+      "El archivo ya pertenece al contenido.",
     );
   safeRemove(u.temporary_path, config.uploadDir);
   transaction(() => {
+    db.prepare("DELETE FROM preparation_jobs WHERE upload_id=?").run(u.id);
     db.prepare(
       "UPDATE uploads SET status='cancelled',updated_at=? WHERE id=?",
     ).run(now(), u.id);
     if (
       !db
         .prepare(
-          "SELECT id FROM uploads WHERE movie_id=? AND status IN ('pending','finalizing')",
+          "SELECT id FROM uploads WHERE media_id=? AND status IN ('pending','finalizing')",
         )
-        .get(u.movie_id)
+        .get(u.media_id)
     )
-      restoreMovie(u.movie_id);
+      restoreVideo(u.media_id);
   });
   res.status(204).end();
 });
