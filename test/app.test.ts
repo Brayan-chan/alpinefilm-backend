@@ -593,3 +593,104 @@ test("recupera preparación interrumpida sin sustituir el original por un MP4 pa
   assert.equal(fs.existsSync(dest), false);
   assert.equal(fs.existsSync(dest + ".preparing.mp4"), false);
 });
+
+test('MKV llamado .mkv.mp4 conserva dos audios y subtítulos; capítulos comparten subidas', async () => {
+  const series = crypto.randomUUID(), season = crypto.randomUUID(), episode = crypto.randomUUID(), asset = crypto.randomUUID();
+  const stamp = new Date().toISOString();
+  db.prepare('INSERT INTO series(id,title,created_at,updated_at) VALUES(?,?,?,?)').run(series,'Serie',stamp,stamp);
+  db.prepare('INSERT INTO seasons(id,series_id,number,created_at,updated_at) VALUES(?,?,1,?,?)').run(season,series,stamp,stamp);
+  db.prepare('INSERT INTO media_assets(id,updated_at) VALUES(?,?)').run(asset,stamp);
+  db.prepare('INSERT INTO episodes(id,season_id,media_id,number,title,created_at,updated_at) VALUES(?,?,?,1,?,?,?)').run(episode,season,asset,'Capítulo',stamp,stamp);
+  assert.throws(() => db.prepare('INSERT INTO seasons(id,series_id,number,created_at,updated_at) VALUES(?,?,1,?,?)').run(crypto.randomUUID(),series,stamp,stamp));
+  const file = path.join(root,'capitulo1.mkv.mp4'), sub = path.join(root,'sample.srt');
+  fs.writeFileSync(sub,'1\n00:00:00,000 --> 00:00:00,800\nHola\n');
+  execFileSync('ffmpeg',['-v','error','-i',movieFile,'-f','lavfi','-i','sine=duration=1','-i',sub,
+    '-map','0:v','-map','1:a','-map','1:a','-map','2:s','-c:v','copy','-c:a','aac','-c:s','srt','-f','matroska',file]);
+  assert.equal((await probe(file,true)).container,'matroska');
+  const bytes = fs.readFileSync(file);
+  const r = await request(app).post('/api/v1/admin/uploads').set('Authorization',admin)
+    .send({episodeId:episode,fileName:'capitulo1.mkv.mp4',fileSize:bytes.length,mimeType:'video/mp4'});
+  assert.equal(r.status,201,JSON.stringify(r.body));
+  const id = r.body.data.uploadId;
+  assert.equal(r.body.data.episodeId,episode);
+  assert.equal(r.body.data.movieId,undefined);
+  assert.equal((await chunk(id,bytes)).status,204);
+  const result = await request(app).post(`/api/v1/admin/uploads/${id}/complete?async=true`).set('Authorization',admin);
+  assert.equal(result.status,202);
+  const deadline = Date.now()+15000;
+  let job: any;
+  do {
+    await new Promise(r => setTimeout(r,25));
+    job = db.prepare('SELECT * FROM preparation_jobs WHERE upload_id=?').get(id);
+  } while (['running','queued'].includes(job.status) && Date.now()<deadline);
+  assert.equal(job.status,'completed',JSON.stringify(job));
+  const saved = db.prepare('SELECT * FROM media_assets WHERE id=?').get(asset);
+  const info = await probe(saved.video_path);
+  assert.equal(info.container,'mp4');
+  assert.equal(info.audioTracks,2);
+  assert.deepEqual(info.subtitleCodecs,['mov_text']);
+  assert.equal(db.prepare('SELECT status FROM episodes WHERE id=?').get(episode).status,'hidden');
+  assert.equal(db.prepare('SELECT id FROM movies WHERE id=?').get(episode),undefined);
+  assert.equal(fs.existsSync(db.prepare('SELECT temporary_path FROM uploads WHERE id=?').get(id).temporary_path),false);
+});
+
+test('cola recupera reinicio, conserva fallos y permite reintentar', async () => {
+  const m = await createMovie('Cola recuperada'), id = await createUpload(m);
+  await chunk(id);
+  db.prepare("INSERT INTO preparation_jobs VALUES(?,'running',NULL,NULL,?)").run(id,new Date().toISOString());
+  db.prepare("UPDATE uploads SET status='finalizing' WHERE id=?").run(id);
+  recoverUploads();
+  assert.equal(db.prepare('SELECT status FROM preparation_jobs WHERE upload_id=?').get(id).status,'queued');
+  const { drainPreparations } = await import('../src/uploads.js');
+  await drainPreparations();
+  assert.equal(db.prepare('SELECT status FROM preparation_jobs WHERE upload_id=?').get(id).status,'completed');
+  assert.equal(db.prepare('SELECT video_path FROM movies WHERE id=?').get(m).video_path,
+    db.prepare('SELECT video_path FROM media_assets WHERE id=?').get(m).video_path);
+  const bad = Buffer.from('not a video'), badMovie = await createMovie('Inválido'), badId = await createUpload(badMovie,bad);
+  await chunk(badId,bad);
+  db.prepare("INSERT INTO preparation_jobs VALUES(?,'queued',NULL,NULL,?)").run(badId,new Date().toISOString());
+  await drainPreparations();
+  assert.equal(db.prepare('SELECT status FROM preparation_jobs WHERE upload_id=?').get(badId).status,'failed');
+  const u = db.prepare('SELECT * FROM uploads WHERE id=?').get(badId);
+  assert.equal(u.status,'pending');
+  assert.deepEqual(fs.readFileSync(u.temporary_path),bad);
+  assert.equal((await request(app).delete(`/api/v1/admin/uploads/${badId}`).set('Authorization',admin)).status,204);
+  assert.equal(db.prepare('SELECT * FROM preparation_jobs WHERE upload_id=?').get(badId),undefined);
+});
+
+test('rechaza propietario ambiguo y conserva película en MKV fallido', async () => {
+  const m = await createMovie('Propietario');
+  const r = await request(app).post('/api/v1/admin/uploads').set('Authorization',admin)
+    .send({movieId:m,episodeId:crypto.randomUUID(),fileName:'a.mkv',fileSize:1});
+  assert.equal(r.status,400);
+  const file = path.join(root,'capitulo1.mkv.mp4'), bytes=fs.readFileSync(file);
+  const id = await createUpload(m,bytes,{fileName:'a.mkv',mimeType:'video/x-matroska'});
+  await chunk(id,bytes);
+  const { config } = await import('../src/config.js');
+  const previous = config.FFMPEG_PATH;
+  config.FFMPEG_PATH='/missing/ffmpeg';
+  try {
+    const failed = await request(app).post(`/api/v1/admin/uploads/${id}/complete`).set('Authorization',admin);
+    assert.equal(failed.status,503);
+    assert.deepEqual(fs.readFileSync(db.prepare('SELECT temporary_path FROM uploads WHERE id=?').get(id).temporary_path),bytes);
+  } finally { config.FFMPEG_PATH=previous; }
+  const completed = await request(app).post(`/api/v1/admin/uploads/${id}/complete`).set('Authorization',admin);
+  assert.equal(completed.status,200,JSON.stringify(completed.body));
+});
+
+test('capítulos: unicidad, propiedad de videos y progreso independiente', () => {
+  const episode = db.prepare('SELECT * FROM episodes LIMIT 1').get();
+  const stamp = new Date().toISOString();
+  const asset = crypto.randomUUID();
+  db.prepare('INSERT INTO media_assets(id,updated_at) VALUES(?,?)').run(asset,stamp);
+  assert.throws(() => db.prepare('INSERT INTO episodes(id,season_id,media_id,number,title,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
+    .run(crypto.randomUUID(),episode.season_id,asset,episode.number,'Duplicado',stamp,stamp));
+  const movie = db.prepare('SELECT id FROM movies LIMIT 1').get();
+  assert.throws(() => db.prepare('INSERT INTO episodes(id,season_id,media_id,number,title,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
+    .run(crypto.randomUUID(),episode.season_id,movie.id,2,'Otro',stamp,stamp));
+  db.prepare('INSERT INTO episode_progress VALUES(?,?,?,?,?,?)').run(adminId,episode.id,10,100,0,stamp);
+  db.prepare('INSERT INTO episode_progress VALUES(?,?,?,?,?,?)').run(viewerId,episode.id,90,100,0,stamp);
+  assert.equal(db.prepare('SELECT position_seconds FROM episode_progress WHERE user_id=? AND episode_id=?').get(adminId,episode.id).position_seconds,10);
+  assert.equal(db.prepare('SELECT position_seconds FROM episode_progress WHERE user_id=? AND episode_id=?').get(viewerId,episode.id).position_seconds,90);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+});

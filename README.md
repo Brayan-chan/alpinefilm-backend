@@ -131,3 +131,17 @@ Cada fragmento se sincroniza a disco antes de confirmar el offset. Las pruebas d
 Después del intercambio aplica migraciones como `alpinefilm`, instala OpenRC y comprueba salud. Si falla después de intercambiar el código, detiene la nueva instancia y conserva el respaldo para recuperación supervisada; no restaura bases automáticamente. Los archivos multimedia siguen en sus directorios configurados. No se debe ejecutar en paralelo con otra actualización ni con otra instancia manual de Node.
 
 Los archivos MPEG-TS con nombre .mp4 se preparan automáticamente al finalizar mediante ffmpeg -c copy. Se conserva el original hasta confirmar el MP4; se copia el video principal y todas las pistas de audio, omitiendo datos auxiliares. Solo se ejecuta una preparación a la vez, con límite de 30 minutos. Necesita espacio temporal adicional. Los MP4 reales se conservan sin cambios. Si se interrumpe el servidor, la subida puede finalizarse otra vez.
+
+
+## Actualización 1.2.0: series
+
+Incluye migraciones 2 y 3, administración de series/temporadas/capítulos,
+preparación compartida MP4/MKV/MPEG-TS, cola persistente y reproducción de capítulos.
+No requiere nuevas variables de entorno: conserva la configuración actual.
+Para actualizar una instalación existente usa `deploy/upgrade.sh`, no `install.sh`
+ni `env:setup`. El script conserva el .env y respalda SQLite antes de migrar.
+El rollback requiere una base compatible; no basta restaurar el código anterior.
+
+Las pruebas usan bases temporales. Ejecuta build antes de test (las pruebas de
+migración importan dist). Con FRONTEND_PATH se verifica también el cliente móvil.
+La validación física en Android/TV debe hacerse después de desplegar.

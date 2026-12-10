@@ -16,7 +16,7 @@ import {
   requireAuth,
 } from "./security.js";
 import { parseRange, safeRemove } from "./media.js";
-import { busyMovies } from "./uploads.js";
+import { busyMovies, hasPreparation } from "./uploads.js";
 export const library = Router();
 export const mapMovie = (m: any) => ({
   id: m.id,
@@ -350,7 +350,7 @@ for (const action of ["publish", "unpublish"])
   });
 library.delete("/admin/movies/:id", (req, res) => {
   const m = movie(String(req.params.id), true);
-  if (busyMovies.has(m.id))
+  if (busyMovies.has(m.id) || hasPreparation(m.id))
     throw new ApiError(
       409,
       "UPLOAD_BUSY",

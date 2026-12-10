@@ -1,3 +1,4 @@
+import { migrateSeries } from "./series-migration.js";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -44,6 +45,18 @@ if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version=1").get()) {
     throw e;
   }
 }
+migrateSeries(db);
+if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version=3").get()) {
+  transaction(() => {
+    db.exec(
+      "CREATE TABLE file_deletions(id INTEGER PRIMARY KEY,path TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('video','poster','subtitle','upload')))",
+    );
+    db.prepare("INSERT INTO schema_migrations VALUES(3,?)").run(
+      new Date().toISOString(),
+    );
+  });
+}
+
 export function transaction<T>(fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {

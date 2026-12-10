@@ -1,11 +1,21 @@
+import { cleanSeriesFiles } from "./series.js";
 import { app } from "./app.js";
 import { config } from "./config.js";
 import { db } from "./db.js";
-import { cleanupUploads, recoverUploads } from "./uploads.js";
+import {
+  cleanupUploads,
+  recoverUploads,
+  drainPreparations,
+} from "./uploads.js";
 recoverUploads();
+cleanSeriesFiles();
+void drainPreparations().catch(() =>
+  console.error("Falló la cola de preparación"),
+);
 const cleanup = setInterval(() => {
   try {
     cleanupUploads();
+    cleanSeriesFiles();
   } catch (e) {
     console.error("Falló limpieza de subidas");
   }
