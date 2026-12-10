@@ -1,3 +1,5 @@
+import { episodePlayback } from "./episode-playback.js";
+import { seriesRouter } from "./series.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import express, {
@@ -60,7 +62,7 @@ app.get("/api/v1/health", (_req, res) => {
     res.json({
       data: {
         ok: true,
-        version: "1.1.0",
+        version: "1.2.0",
         database: "connected",
         storage: "available",
         uptimeSeconds: Math.floor(process.uptime()),
@@ -73,13 +75,15 @@ app.get("/api/v1/health", (_req, res) => {
 app.get("/api/v1/config", requireAuth, (_req, res) =>
   res.json({
     data: {
-      version: "1.1.0",
+      version: "1.2.0",
       chunkSize: config.UPLOAD_CHUNK_BYTES,
       maxVideoBytes: config.MAX_VIDEO_BYTES,
       maxPosterBytes: config.MAX_POSTER_BYTES,
       maxSubtitleBytes: config.MAX_SUBTITLE_BYTES,
       videoFormat: "MP4",
       transcoding: false,
+      acceptedVideoContainers: ["mp4", "matroska", "mpegts"],
+      asynchronousPreparation: true,
     },
   }),
 );
@@ -88,7 +92,9 @@ app.get("/api/v1/storage", requireAuth, requireAdmin, (_req, res) =>
 );
 app.use("/api/v1", auth);
 app.use("/api/v1/admin/uploads", uploads);
+app.use("/api/v1", episodePlayback);
 app.use("/api/v1", library);
+app.use("/api/v1", seriesRouter);
 app.use((req, _res, next) =>
   next(new ApiError(404, "NOT_FOUND", "Ruta no encontrada.")),
 );
